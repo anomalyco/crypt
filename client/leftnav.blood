@@ -27,7 +27,7 @@ pub const NAV_SHOWN: u64 = 8
 /// What a frame declares for the sidebar at most (`leftnav_nodes`): its head, headings and
 /// foot; one row, with a count and a chevron; and how many rows are no label's and no
 /// account's inbox (the shared places, the spaces, one account's own places).
-const NAV_NODES: u64 = 160
+const NAV_NODES: u64 = 176
 const NAV_ROW_NODES: u64 = 19
 const NAV_OTHER_ROWS: u64 = 64
 /// The most opened labels the settings keep, the longest id one of them may have, the most
@@ -36,6 +36,8 @@ pub const NAV_OPEN_MAX: u64 = 64
 pub const NAV_ID_MAX: u64 = 512
 pub const NAV_LABELS_MAX: u64 = 400
 const NAV_TROUBLES: u64 = 3
+const NAV_TROUBLE_H: f32 = 40.0
+const NAV_TROUBLE_SUB_LH: f32 = 15.0
 /// Align with the rows unless the window controls need more room.
 const NAV_LEAD: f32 = 14.0
 
@@ -741,22 +743,36 @@ fn nav_foot(mut v: ui.View<Act>, s: Shell, k: Look) {
     v.end(move foot)
 }
 
-/// An account's lasting problem, in Settings' own words for it: its name, then what is wrong,
-/// in the stronger tone where only the person can put it right. A press opens Settings.
+/// An account's lasting problem, in Settings' own words for it: what is wrong on the first line
+/// and the account below, so a long address never clips the status. A press unlocks Keychain or
+/// opens Settings scrolled to Accounts.
 fn nav_trouble(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, a: Account) {
     let name = if a.name.len() > 0 { a.name.clone() } else { a.address.clone() }
     let issue = sync_status(a)
-    let words = "${name} · ${issue}"
-    let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 0.0 })
+    let said = "${issue}, ${name}"
+    let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(NAV_TROUBLE_H), gap: 0.0 })
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
     let kind = match a.trouble { .Some(t) => t.kind, .None => post.TroubleKind.Other }
-    let act = if kind == .Keychain { Act.UnlockKeychain { account: a.id.clone() } } else { Act.PrefsOpen }
-    let _ = pane_hit(mut v, "open", words, ui.Color.clear(), k.picked, s.hover, R_KEY, act)
-    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
+    let act = if kind == .Keychain {
+        Act.UnlockKeychain { account: a.id.clone() }
+    } else {
+        Act.PrefsOpenAccounts { account: a.id.clone() }
+    }
+    let id = pane_hit(mut v, "open", said, ui.Color.clear(), k.picked, s.hover, R_KEY, act)
+    let glyph = if kind == .Keychain { "lock" } else { "exclamationmark.triangle" }
+    let tone = match kind {
+        .SignIn | .Certificate => k.bad
+        .Keychain | .Storage => k.warn
+        _ => if id == s.hover { k.text } else { k.muted }
+    }
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     v.decorative()
-    paper.v_pad(mut v, insets(10.0, 0.0, 10.0, 0.0))
-    line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR),
-        if kind == .SignIn { k.bad } else if kind == .Keychain { k.warn } else { k.muted })
+    paper.v_pad(mut v, insets(10.0, 0.0, 8.0, 0.0))
+    nav_symbol(mut v, "glyph", glyph, NAV_GLYPH, 13.0, tone)
+    let text = v.open_col("text", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    line(mut v, "issue", issue, .Fill, PANE_META_LH, font(PT_META, ui.FACE_MEDIUM), tone)
+    line(mut v, "name", name, .Fill, NAV_TROUBLE_SUB_LH, font(PT_SMALL, ui.FACE_REGULAR), k.faint)
+    v.end(move text)
     v.end(move c)
     v.end(move box)
     v.end(move cell)

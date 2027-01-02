@@ -317,7 +317,7 @@ test "refresh errors and typed band status keep causes distinct (#164)" {
     assert ui_issue_act(kind) is .UnlockKeychain { .. }
     assert ui_issue_said(kind, label) == "Keychain locked. Unlock Keychain"
     assert ui_issue_act(.Some(.Offline)) is .Refresh
-    assert ui_issue_act(.Some(.RateLimited)) is .PrefsOpen
+    assert ui_issue_act(.Some(.RateLimited)) is .PrefsOpenAccounts { .. }
 }
 
 priv struct TokenState {
@@ -2119,4 +2119,104 @@ test "searching inside Trash and Spam preserves scope for local, server, message
     app.s.list.scope = "@junk"
     let sc_sp = tm_render(app)
     assert sc_sp.slab.v.decl.find(fid_search()) is .Some(si) && tm_node_text(sc_sp, si.to_u64()) == "Search Spam"
+}
+
+test "sidebar trouble row puts status above account and opens Settings at Accounts (#344)" {
+    let app = TmApp {}
+    app.s.vw = 1000.0
+    app.s.vh = 600.0
+    app.s.prefs.sidebar = true
+    app.s.dir.loaded = true
+    app.s.list.loaded = true
+    app.s.setup.offered = true
+    let long_addr = "very.long.account.address.for.testing@subdomain.example.invalid"
+    app.s.dir.accounts = [
+        Account {
+            id: "a1", name: "", address: long_addr.clone(), imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .Other, reason: .None }),
+        },
+        Account {
+            id: "a2", name: "Vault", address: "vault@example.invalid", imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk }),
+        },
+    ]
+    let sc = tm_render(app)
+    let foot = root_id().child("leftnav").child("foot")
+    let r0 = foot.index(0).child("row")
+    let c0 = r0.child("c")
+    let .Some(g0) = sc.slab.v.decl.find(c0.child("glyph")) else { assert false; return }
+    let .Some(i0) = sc.slab.v.decl.find(c0.child("text").child("issue")) else { assert false; return }
+    let .Some(n0) = sc.slab.v.decl.find(c0.child("text").child("name")) else { assert false; return }
+    let .Some(sg) = sc.slab.v.decl.find(foot.child("settings").child("row").child("c").child("glyph")) else { assert false; return }
+    // Status and account are separate stacked lines, with the glyph aligned to Settings.
+    let .Some(i0t) = sc.slab.v.decl.find(c0.child("text").child("issue").child("t")) else { assert false; return }
+    let .Some(n0t) = sc.slab.v.decl.find(c0.child("text").child("name").child("t")) else { assert false; return }
+    assert tm_node_text(sc, i0t.to_u64()) == "Couldn’t check mail"
+    assert tm_node_text(sc, n0t.to_u64()) == long_addr
+    let gi = sc.slab.laid.target[g0.to_u64()]
+    let si = sc.slab.laid.target[sg.to_u64()]
+    let ir = sc.slab.laid.target[i0.to_u64()]
+    let nr = sc.slab.laid.target[n0.to_u64()]
+    assert gi.x == si.x && gi.w == si.w
+    assert ir.y + ir.h <= nr.y + 0.5
+    assert ir.w > 120.0
+
+    // Band issue action targets the matching troubled account; shelf allows it.
+    let act = ui_band_issue_act(app.s, .Some(.Other))
+    assert act is .PrefsOpenAccounts { account } && account == "a1"
+    assert shelf_allows(Act.PrefsOpenAccounts { account: "a1" })
+
+    // Reducing PrefsOpenAccounts opens Settings and records the pending reveal; PrefsOpen/PrefsClose clear it.
+    let _ = reduce(mut app.s, Act.PrefsOpenAccounts { account: "a1" })
+    assert app.s.prefs_open && app.s.prefs_reveal == .Some("a1")
+    let _ = reduce(mut app.s, Act.PrefsOpen)
+    assert app.s.prefs_open && app.s.prefs_reveal is .None
+    let _ = reduce(mut app.s, Act.PrefsOpenAccounts { account: "a1" })
+    let _ = reduce(mut app.s, Act.PrefsClose)
+    assert !app.s.prefs_open && app.s.prefs_reveal is .None
+
+    // In a short window, prefs_scroll_to_accounts scrolls Settings down so Accounts and the row are visible.
+    let _ = reduce(mut app.s, Act.PrefsOpenAccounts { account: "a1" })
+    let ps = tm_render(app)
+    let pane = fid_prefs_scroll()
+    assert ps.eph.scroll_of(pane) == 0.0
+    assert prefs_scroll_to_accounts(app.s, mut ps, "a1")
+    let moved = ps.eph.scroll_of(pane)
+    assert moved > 200.0
+    let .Some(pv) = ps.slab.v.decl.find(pane) else { assert false; return }
+    let .Some(pt) = ps.slab.v.decl.find(pane.child("title")) else { assert false; return }
+    let .Some(ph) = ps.slab.v.decl.find(pane.child("accounts")) else { assert false; return }
+    let .Some(pa) = ps.slab.v.decl.find(pane.index(0)) else { assert false; return }
+    let port = ps.slab.laid.target[pv.to_u64()]
+    let origin = ps.slab.laid.target[pt.to_u64()].y - PRF_PAD
+    let head_top = ps.slab.laid.target[ph.to_u64()].y - origin
+    let row_rect = ps.slab.laid.target[pa.to_u64()]
+    let row_top = row_rect.y - origin
+    let row_bot = row_top + row_rect.h
+    assert head_top >= moved - 1.0 && head_top < moved + port.h
+    assert row_top >= moved - 1.0 && row_bot <= moved + port.h + 1.0
+
+    // With many accounts, targeting the last one brings that row into the viewport.
+    for k in 0..14 {
+        app.s.dir.accounts.push(Account { id: "extra-${k}", name: "Extra ${k}", address: "e${k}@example.invalid", imap: true })
+    }
+    let last_ix = app.s.dir.accounts.len() - 1
+    let last_id = app.s.dir.accounts[last_ix].id.clone()
+    let pm = tm_render(app)
+    assert prefs_scroll_to_accounts(app.s, mut pm, last_id)
+    let moved_last = pm.eph.scroll_of(pane)
+    let .Some(mv) = pm.slab.v.decl.find(pane) else { assert false; return }
+    let .Some(mt) = pm.slab.v.decl.find(pane.child("title")) else { assert false; return }
+    let .Some(ml) = pm.slab.v.decl.find(pane.index(last_ix)) else { assert false; return }
+    let mport = pm.slab.laid.target[mv.to_u64()]
+    let morigin = pm.slab.laid.target[mt.to_u64()].y - PRF_PAD
+    let lrect = pm.slab.laid.target[ml.to_u64()]
+    assert lrect.y - morigin >= moved_last - 1.0
+    assert lrect.y - morigin + lrect.h <= moved_last + mport.h + 1.0
+
+    // In a window tall enough to fit the whole sheet, scrolling is a no-op.
+    app.s.vh = 4000.0
+    let tall = tm_render(app)
+    assert !prefs_scroll_to_accounts(app.s, mut tall, "a1")
+    assert tall.eph.scroll_of(pane) == 0.0
 }

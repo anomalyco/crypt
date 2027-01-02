@@ -1434,10 +1434,22 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             s.folders_open = false
             s.link = LinkCard {}
             s.prefs_open = true
+            s.prefs_reveal = .None
             keymap_rest(mut s)
             native_prefs_opened(mut s)
         }
-        .PrefsClose => { s.prefs_open = false }
+        .PrefsOpenAccounts { account } => {
+            s.folders_open = false
+            s.link = LinkCard {}
+            s.prefs_open = true
+            s.prefs_reveal = .Some(account.clone())
+            keymap_rest(mut s)
+            native_prefs_opened(mut s)
+        }
+        .PrefsClose => {
+            s.prefs_open = false
+            s.prefs_reveal = .None
+        }
         .SetDark { on } => {
             s.prefs.dark = on
             s.prefs.appearance = if on { .Dark } else { .Light }

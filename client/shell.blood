@@ -417,6 +417,8 @@ pub fn prepare(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) needs { ui
     if s.find.reveal && find_reveal(mut s, mut w, mut sh) { dirty = true }
     // Bring the keyboard-focused message into view.
     if s.reader.msg_reveal && rk_reveal(mut s, mut w, mut sh) { dirty = true }
+    // Settings opened from an account trouble row scrolls to Accounts (prefs.blood).
+    if s.prefs_reveal is .Some(_) && prefs_reveal(mut s, mut w, mut sh) { dirty = true }
     // Wherever the conversation was moved to, what the window shows of its pages is declared.
     if page_bands(mut s, w) { dirty = true }
     // At rest the letters no longer shown are let go before they crowd out new ones (glyphs.blood).
