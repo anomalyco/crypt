@@ -138,6 +138,25 @@ function buildDraftRow(
   )
 }
 
+/** DraftRows for the active Drafts scope plus indexed threads not already covered by a draft. */
+export function draftScopeRows(
+  state: Pick<AppState, "scope" | "dir" | "draftRows" | "rows">,
+): { drafts: DraftRowData[]; threads: ThreadRow[] } {
+  const scopeAccount = state.dir?.boxes.find((b) => b.id === state.scope)?.account ?? ""
+  const drafts = state.draftRows.filter((d) => !scopeAccount || d.account === scopeAccount)
+  const covered = new Set<string>()
+  for (const d of drafts) {
+    if (d.conversation) covered.add(threadCursorId({ account: d.account, id: d.conversation }))
+  }
+  const threads: ThreadRow[] = []
+  for (const r of state.rows) {
+    if ("Thread" in r && !covered.has(threadCursorId(r.Thread.key))) {
+      threads.push(r.Thread)
+    }
+  }
+  return { drafts, threads }
+}
+
 export function isDraftsScope(state: AppState): boolean {
   if (state.scope === "@drafts") return true
   const box = state.dir?.boxes.find((b) => b.id === state.scope)
@@ -237,7 +256,7 @@ export function renderList(
     state.searchQuery !== null
       ? state.searchHits.length === 0
       : isDraftsScope(state)
-        ? state.draftRows.length === 0 && state.rows.length === 0
+        ? (() => { const d = draftScopeRows(state); return d.drafts.length === 0 && d.threads.length === 0 })()
         : state.rows.length === 0
   if (state.loadingList && isEmptyForMode) {
     tray.appendChild(
@@ -293,9 +312,7 @@ export function renderList(
       )
     }
   } else if (isDraftsScope(state)) {
-    const scopeAccount = state.dir?.boxes.find((b) => b.id === state.scope)?.account ?? ""
-    const localDrafts = state.draftRows.filter((d) => !scopeAccount || d.account === scopeAccount)
-    const indexedThreads = state.rows.filter((r): r is { Thread: ThreadRow } => "Thread" in r)
+    const { drafts: localDrafts, threads: indexedThreads } = draftScopeRows(state)
     if (localDrafts.length === 0 && indexedThreads.length === 0) {
       tray.appendChild(
         el(
@@ -312,7 +329,7 @@ export function renderList(
       }
       if (indexedThreads.length > 0) {
         if (localDrafts.length > 0) scroll.appendChild(el("div", { class: "day-heading" }, "Synced drafts"))
-        for (const r of indexedThreads) scroll.appendChild(buildThreadRow(r.Thread, state, actions, activeKey))
+        for (const t of indexedThreads) scroll.appendChild(buildThreadRow(t, state, actions, activeKey))
       }
       tray.appendChild(scroll)
     }

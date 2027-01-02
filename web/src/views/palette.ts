@@ -11,6 +11,7 @@ import {
   senderAliasMatches,
 } from "../sanitize"
 import type { AppState, ConvKey } from "../types"
+import { draftScopeRows, isDraftsScope } from "./list"
 
 export interface PaletteItem {
   title: string
@@ -43,7 +44,9 @@ function activeThreadTarget(state: AppState): {
     const pool =
       state.searchQuery !== null
         ? state.searchHits.map((h) => h.row)
-        : state.rows.filter((r) => "Thread" in r).map((r) => r.Thread)
+        : isDraftsScope(state)
+          ? draftScopeRows(state).threads
+          : state.rows.filter((r) => "Thread" in r).map((r) => r.Thread)
     const found = pool.find((t) => `${t.key.account}\x1f${t.key.id}` === state.cursorKey)
     if (found) {
       return {
