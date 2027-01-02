@@ -156,15 +156,24 @@ pub fn ui_issue_act(kind: Option<post.TroubleKind>) -> Act {
         .Some(.Keychain) => Act.UnlockKeychain { account: "" }
         .Some(.Offline) => Act.Refresh
         .None => Act.CheckMail
-        _ => Act.PrefsOpen
+        _ => Act.PrefsOpenAccounts { account: "" }
     }
 }
 
 /// Action dispatched when clicking a band status item in context: an account-level Offline
-/// trouble while the local service is up retries mail sync instead of only reloading local state.
+/// trouble while the local service is up retries mail sync instead of only reloading local state,
+/// and other account troubles open Settings scrolled to the matching account.
 pub fn ui_band_issue_act(s: Shell, kind: Option<post.TroubleKind>) -> Act {
     if kind is .Some(.Offline) && !s.net.down && s.dir.accounts.len() > 0 { return Act.CheckMail }
-    ui_issue_act(kind)
+    let act = ui_issue_act(kind)
+    if act is .PrefsOpenAccounts { .. } && kind is .Some(want) {
+        for a in s.dir.accounts {
+            if a.trouble is .Some(t) && t.kind == want {
+                return Act.PrefsOpenAccounts { account: a.id.clone() }
+            }
+        }
+    }
+    act
 }
 
 /// Accessibility label for a band status item.

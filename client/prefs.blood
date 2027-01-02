@@ -19,6 +19,71 @@ const PRF_NOTE_Y: f32 = 32.0
 const PRF_CELLS_W: f32 = 246.0
 const PRF_KEYCHAIN_H: f32 = 52.0
 
+/// The Settings sheet's scrollable body (`draw_prefs`).
+pub fn fid_prefs_scroll() -> ui.Id {
+    root_id().child("prefs").child("place").child("sheet").child("all")
+}
+
+/// Scrolls an already laid-out Settings sheet to the `Accounts` heading, and further down when
+/// needed so `account`'s row (and its trouble strip) sits inside the viewport. True when moved.
+pub fn prefs_scroll_to_accounts(s: Shell, mut w: ui.Scene<Act>, account: str) -> bool {
+    let pane = fid_prefs_scroll()
+    let .Some(view) = w.slab.v.decl.find(pane) else { return false }
+    let .Some(title_ix) = w.slab.v.decl.find(pane.child("title")) else { return false }
+    let .Some(head_ix) = w.slab.v.decl.find(pane.child("accounts")) else { return false }
+    let laid = w.slab.laid.target.len()
+    if view.to_u64() >= laid || title_ix.to_u64() >= laid || head_ix.to_u64() >= laid { return false }
+    let port = w.slab.laid.target[view.to_u64()]
+    let .Some(range) = w.scroll_range(port.x + port.w / 2.0, port.y + port.h / 2.0) else { return false }
+    if range.key != pane.bits || range.most <= 0.0 { return false }
+    let origin = w.slab.laid.target[title_ix.to_u64()].y - PRF_PAD
+    let want: f32 = w.slab.laid.target[head_ix.to_u64()].y - origin
+    if account != "" {
+        for i in 0..s.dir.accounts.len() {
+            if s.dir.accounts[i].id == account {
+                if w.slab.v.decl.find(pane.index(i)) is .Some(row_ix) && row_ix.to_u64() < laid {
+                    let row = w.slab.laid.target[row_ix.to_u64()]
+                    let row_top = row.y - origin
+                    let row_bot = row_top + row.h
+                    if row_bot + PRF_PAD > want + port.h {
+                        want = if row.h + 2.0 * PRF_PAD >= port.h {
+                            row_top - 12.0
+                        } else {
+                            row_bot + PRF_PAD - port.h
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    want = std.num.min<f32>(range.most, ui.nonneg_f32(want))
+    let dy = want - w.eph.scroll_of(pane)
+    if dy == 0.0 { return false }
+    if w.eph.scroll_by(pane, dy, range.most, w.now_ns) {
+        w.scroll_moved = true
+        return true
+    }
+    false
+}
+
+/// Brings Settings' `Accounts` section (and the requested account row, if any) into view once
+/// Settings is the visible sheet (shell.blood `prepare`). Returns true when a frame was laid out.
+pub fn prefs_reveal(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !s.prefs_open {
+        s.prefs_reveal = .None
+        return false
+    }
+    let .Some(account) = s.prefs_reveal else { return false }
+    if s.palette.open || s.setup.open || s.signature.address != "" { return false }
+    let target = account.clone()
+    s.prefs_reveal = .None
+    w.invalidate()
+    let _ = w.step_host(s, mut sh)
+    let _ = prefs_scroll_to_accounts(s, mut w, target)
+    true
+}
+
 /// Settings, a sheet layer directly under the root stack: a press outside the sheet closes it.
 pub fn draw_prefs(s: Shell, mut v: ui.View<Act>) {
     // One sheet at a time: the renderer sets every word of the overlay layer over every fill on

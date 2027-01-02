@@ -1005,6 +1005,8 @@ pub struct Shell {
     rulebook: Rulebook = Rulebook {}
     folders_open: bool = false
     prefs_open: bool = false
+    /// When set, the next `prepare` scrolls Settings to Accounts (and that account id if non-empty).
+    prefs_reveal: Option<str> = Option.None
     /// R, A or F pressed on a row whose conversation is not read yet: begin once it is.
     reply_after_open: Option<Mode> = Option.None
     /// A message asked for while the last draft was still on its way to the service: it
@@ -1363,6 +1365,7 @@ pub enum Act {
     RenameAccount { account: str, name: str }
     UnlockKeychain { account: str }
     PrefsOpen
+    PrefsOpenAccounts { account: str }
     PrefsClose
     SetDark { on: bool }
     SetDensity { level: u8 }
