@@ -2231,6 +2231,22 @@ window.addEventListener("keydown", (ev) => {
     else void actions.saveCompose(false)
     return
   }
+  if (
+    !ev.defaultPrevented &&
+    mod &&
+    !ev.altKey &&
+    !ev.shiftKey &&
+    key.toLowerCase() === "s" &&
+    state.screen === "compose" &&
+    state.compose &&
+    state.palette.kind === "closed" &&
+    !state.settingsOpen &&
+    !state.foldersOpen
+  ) {
+    ev.preventDefault()
+    if (!ev.repeat) void actions.saveCompose(false)
+    return
+  }
 
   // Escape hierarchy
   if (key === "Escape") {

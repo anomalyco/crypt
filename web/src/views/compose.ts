@@ -30,9 +30,6 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
     } else if (mod && ev.shiftKey && ev.key.toLowerCase() === "f") {
       ev.preventDefault()
       if (pickable) actions.openPalette({ kind: "fromDraft", account: c.draft.account })
-    } else if (mod && ev.key.toLowerCase() === "s") {
-      ev.preventDefault()
-      void actions.saveCompose(false)
     }
   }
 
