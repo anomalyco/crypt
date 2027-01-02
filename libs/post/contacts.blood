@@ -390,9 +390,32 @@ priv fn ct_unfold_lines(text: str) -> Vec<str> {
     lines
 }
 
+/// Splits a structured vCard value on unescaped `;` separators, leaving `\;` and `\\` intact
+/// for `ct_vcard_unescape` (so `\\;` still splits after a literal backslash).
+priv fn ct_split_semi(raw: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == ';' {
+            parts.push(raw[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(raw[start..n].clone())
+    parts
+}
+
 priv fn ct_parse_n_name(val: str) -> str {
     // N:Family;Given;Additional;Prefix;Suffix
-    let parts = val.split(";")
+    let parts = ct_split_semi(val)
     let family = if parts.len() >= 1 { ct_vcard_unescape(parts[0]).trim().clone() } else { "" }
     let given = if parts.len() >= 2 { ct_vcard_unescape(parts[1]).trim().clone() } else { "" }
     if given.len() > 0 && family.len() > 0 { "${given} ${family}" }
@@ -485,8 +508,9 @@ pub fn ct_import_vcard(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut
             let cand = ct_strip_ctrl(ct_strip_tel_scheme(val), 128, false)
             if ct_norm_phone(cand).len() > 0 { phone = cand }
         } else if prop == "org" && org.len() == 0 {
-            let parts = val.split(";")
-            org = ct_strip_ctrl(if parts.len() > 0 { parts[0].clone() } else { val.clone() }, CT_MAX_FIELD, false)
+            let parts = ct_split_semi(decoded)
+            let first = if parts.len() > 0 { ct_vcard_unescape(parts[0]) } else { val.clone() }
+            org = ct_strip_ctrl(first, CT_MAX_FIELD, false)
         } else if prop == "note" && note.len() == 0 {
             note = ct_strip_ctrl(val, CT_MAX_NOTE, true)
         } else if prop == "uid" && uid.len() == 0 {
@@ -534,7 +558,7 @@ pub fn ct_export_vcard(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
             buf.push("N:;${ct_vcard_escape(fn_val, true)};;;\r\n")
             if email.len() > 0 { buf.push("EMAIL:${ct_vcard_escape(email, true)}\r\n") }
             if phone.len() > 0 { buf.push("TEL:${ct_vcard_escape(phone, true)}\r\n") }
-            if org.len() > 0 { buf.push("ORG:${ct_vcard_escape(org, false)}\r\n") }
+            if org.len() > 0 { buf.push("ORG:${ct_vcard_escape(org, true)}\r\n") }
             if note.len() > 0 { buf.push("NOTE:${ct_vcard_escape(note, true)}\r\n") }
             buf.push("END:VCARD\r\n")
         }

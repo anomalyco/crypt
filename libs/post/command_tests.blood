@@ -220,3 +220,39 @@ test "expired sign-in actions are opt-in, include read codes, and preserve Undo 
         assert !detail_setting(mut db, DETAIL_AUTO_SIGNIN)?
     }
 }
+
+test "vCard import and export preserve escaped semicolons and backslashes in N and ORG (#335)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+
+        let vcf = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u1\r\nN:Doe\\; Jr;Jane\\; M;Mid;;\r\nEMAIL:jane@example.invalid\r\nORG:Acme\\; Co;Engineering\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nUID:u2\r\nN:Slash\\\\;Bob;;;\r\nEMAIL:bob@example.invalid\r\nORG:Trail\\\\;Dept\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nUID:u3\r\nFN:Cara\r\nEMAIL:cara@example.invalid\r\nORG:Both\\\\\\; Ltd;Ops\r\nEND:VCARD\r\n"
+        let imp = run(mut db, "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcf)}}}", LOGIC_NOW)?
+        assert imp.contains("\"added\":3")
+
+        assert (find_text(mut db, "SELECT name FROM contacts WHERE uid='u1'", [])? ?? "") == "Jane; M Doe; Jr"
+        assert (find_text(mut db, "SELECT org FROM contacts WHERE uid='u1'", [])? ?? "") == "Acme; Co"
+        assert (find_text(mut db, "SELECT name FROM contacts WHERE uid='u2'", [])? ?? "") == "Bob Slash\\"
+        assert (find_text(mut db, "SELECT org FROM contacts WHERE uid='u2'", [])? ?? "") == "Trail\\"
+        assert (find_text(mut db, "SELECT org FROM contacts WHERE uid='u3'", [])? ?? "") == "Both\\; Ltd"
+
+        // Export escapes literal semicolons in ORG and round-trips losslessly into a fresh store.
+        let exp_raw = run(mut db, "{\"ExportVcard\":{}}", LOGIC_NOW + 1)?
+        let exp_val = std.json.decode_value_bytes(exp_raw, 16) ?? std.json.Value.Null
+        let exported = want_text(field(exp_val, "ok"), "Vcard")?
+        assert exported.contains("ORG:Acme\\; Co\r\n")
+        assert exported.contains("ORG:Trail\\\\\r\n")
+        assert exported.contains("ORG:Both\\\\\\; Ltd\r\n")
+
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        init(mut db2)?
+        let imp2 = run(mut db2, "{\"ImportVcard\":{\"vcard\":${std.json.encode(exported)}}}", LOGIC_NOW + 2)?
+        assert imp2.contains("\"added\":3")
+        assert (find_text(mut db2, "SELECT name FROM contacts WHERE uid='u1'", [])? ?? "") == "Jane; M Doe; Jr"
+        assert (find_text(mut db2, "SELECT org FROM contacts WHERE uid='u1'", [])? ?? "") == "Acme; Co"
+        assert (find_text(mut db2, "SELECT org FROM contacts WHERE uid='u2'", [])? ?? "") == "Trail\\"
+        assert (find_text(mut db2, "SELECT org FROM contacts WHERE uid='u3'", [])? ?? "") == "Both\\; Ltd"
+    }
+}
