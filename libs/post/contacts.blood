@@ -357,10 +357,20 @@ priv fn ct_vcard_escape(raw: str, escape_semi: bool) -> str {
     out.to_str() ?? raw.clone()
 }
 
+priv fn ct_line_is_qp(line: str) -> bool {
+    let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+    if colon == 0 || colon >= line.len() { return false }
+    let head = line[0..colon]
+    let semi = std.bytes.find_byte(head, 0, head.len(), ';')
+    if semi >= head.len() { return false }
+    lower(head[semi + 1..head.len()]).contains("quoted-printable")
+}
+
 priv fn ct_unfold_lines(text: str) -> Vec<str> {
     let lines: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     let has_cur = false
+    let qp_cont = false
     let i: u64 = 0
     let n = text.len()
     while i < n {
@@ -370,7 +380,17 @@ priv fn ct_unfold_lines(text: str) -> Vec<str> {
         let next = end
         if next < n && text.byte(next) == '\r' { next += 1 }
         if next < n && text.byte(next) == '\n' { next += 1 }
-        if line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t') && has_cur {
+        let trimmed = line.trim()
+        let is_boundary = trimmed.eq_ignore_ascii_case("END:VCARD") || trimmed.eq_ignore_ascii_case("BEGIN:VCARD")
+        if qp_cont && has_cur && !is_boundary {
+            if line.len() > 0 && line.byte(line.len() - 1) == '=' && next <= n {
+                cur.push_str(line[0..line.len() - 1])
+                qp_cont = next < n
+            } else {
+                cur.push_str(line)
+                qp_cont = false
+            }
+        } else if !qp_cont && line.len() > 0 && (line.byte(0) == ' ' || line.byte(0) == '\t') && has_cur {
             cur.push_str(line[1..line.len()])
         } else {
             if has_cur {
@@ -378,7 +398,14 @@ priv fn ct_unfold_lines(text: str) -> Vec<str> {
                 if s.len() > 0 { lines.push(s) }
                 cur.clear()
             }
-            cur.push_str(line)
+            let is_qp = ct_line_is_qp(line)
+            if is_qp && line.len() > 0 && line.byte(line.len() - 1) == '=' {
+                cur.push_str(line[0..line.len() - 1])
+                qp_cont = next < n
+            } else {
+                cur.push_str(line)
+                qp_cont = false
+            }
             has_cur = true
         }
         i = next
