@@ -435,6 +435,22 @@ function updateComposeStatus(): void {
     if (action === "send") btn.textContent = c.sending ? "Sending…" : "Send"
     else if (action === "save-primary") btn.textContent = c.saving ? "Saving…" : "Save draft"
   }
+  const wrap = document.querySelector<HTMLElement>(".compose-wrap")
+  if (wrap) {
+    const existing = wrap.querySelector<HTMLElement>(".compose-error")
+    if (c.error) {
+      if (existing) {
+        existing.textContent = c.error
+      } else {
+        const alert = el("p", { class: "compose-error", role: "alert" }, c.error)
+        const footer = wrap.querySelector<HTMLElement>(".compose-footer")
+        if (footer) wrap.insertBefore(alert, footer)
+        else wrap.appendChild(alert)
+      }
+    } else if (existing) {
+      existing.remove()
+    }
+  }
 }
 
 function handleError(err: unknown, fallback?: string): void {
@@ -1897,7 +1913,6 @@ const actions: Actions = {
       } catch (err) {
         if (state.compose === c) {
           c.error = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
-          if (!quiet) render()
         }
         return false
       } finally {
