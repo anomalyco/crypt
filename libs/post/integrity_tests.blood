@@ -524,3 +524,27 @@ test "post.run reports schema refusal before Busy on a contended WAL write" {
         assert busy_write_outcome(current_path)? == "{\"err\":\"Busy\"}"
     }
 }
+
+test "vCard 2.1 quoted-printable soft line breaks unfold before decoding (#339)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+
+        let vcf = "BEGIN:VCARD\r\nVERSION:2.1\r\nUID:qp1\r\nFN;ENCODING=QUOTED-PRINTABLE;CHARSET=UTF-8:Jos=C3=\r\n=A9 Garc=C3=ADa\r\nNOTE;QUOTED-PRINTABLE:Line one =\r\ncontinued =\r\nhere=0D=0ALine two=3D\r\nEMAIL:jose@example.invalid\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nUID:plain1\r\nFN:Plain\r\n  Folded\r\nNOTE:literal=\r\nEMAIL:plain@example.invalid\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:2.1\r\nUID:qp-eof\r\nFN;ENCODING=QUOTED-PRINTABLE:Trunc=\r\nEND:VCARD\r\n"
+        let imp = run(mut db, "{\"ImportVcard\":{\"vcard\":${std.json.encode(vcf)}}}", 1_700_000_000_000)?
+        assert imp.contains("\"added\":3")
+
+        assert (find_text(mut db, "SELECT name FROM contacts WHERE uid='qp1'", [])? ?? "") == "José García"
+        assert (find_text(mut db, "SELECT note FROM contacts WHERE uid='qp1'", [])? ?? "") == "Line one continued here\nLine two="
+        assert (find_text(mut db, "SELECT email FROM contacts WHERE uid='qp1'", [])? ?? "") == "jose@example.invalid"
+
+        // Ordinary RFC folding and non-QP trailing '=' stay intact and do not swallow EMAIL.
+        assert (find_text(mut db, "SELECT name FROM contacts WHERE uid='plain1'", [])? ?? "") == "Plain Folded"
+        assert (find_text(mut db, "SELECT note FROM contacts WHERE uid='plain1'", [])? ?? "") == "literal="
+        assert (find_text(mut db, "SELECT email FROM contacts WHERE uid='plain1'", [])? ?? "") == "plain@example.invalid"
+
+        // A dangling soft break right before END:VCARD does not swallow the card boundary.
+        assert (find_text(mut db, "SELECT name FROM contacts WHERE uid='qp-eof'", [])? ?? "") == "Trunc"
+    }
+}
