@@ -457,6 +457,8 @@ function enterLogin(error = ""): void {
   state.listError = ""
   viewNeedsReload = false
   viewNeedsQuietReload = false
+  refreshingListKey = null
+  pendingLoadMoreKey = null
   readerIsTail = false
   readerRefreshPending = false
   readerSeq += 1
@@ -502,6 +504,25 @@ async function loadDraftRows(): Promise<void> {
 
 let viewNeedsReload = false
 let viewNeedsQuietReload = false
+let refreshingListKey: string | null = null
+let pendingLoadMoreKey: string | null = null
+
+function viewListKey(scope: string, tab: string | null): string {
+  return `view:${scope}:${scope === "@inboxes" ? (tab ?? "") : ""}`
+}
+
+function activeListKey(): string {
+  if (state.searchQuery !== null) return `search:${state.searchQuery}`
+  return viewListKey(state.scope, state.tab)
+}
+
+function syncLoadMoreButton(): void {
+  const btn = document.querySelector<HTMLButtonElement>(".list-footer > button")
+  if (!btn) return
+  const busy = state.loadingMore || (pendingLoadMoreKey !== null && pendingLoadMoreKey === activeListKey())
+  btn.disabled = busy
+  btn.textContent = busy ? "Loading…" : "Load more"
+}
 
 function resetSearchState(): void {
   state.searchQuery = null
@@ -514,17 +535,26 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
   const { more = false, quiet = false, preserveScroll = false } = opts
   const epoch = ++state.epoch
   const viewEpoch = more && state.view ? state.view.epoch : epoch
+  const listKey = viewListKey(state.scope, state.tab)
   if (more) state.loadingMore = true
   else {
-    state.loadingMore = false
-    if (quiet) viewNeedsQuietReload = true
-    else {
+    refreshingListKey = listKey
+    if (quiet) {
+      if (pendingLoadMoreKey !== listKey) pendingLoadMoreKey = null
+      state.loadingMore = pendingLoadMoreKey === listKey
+      viewNeedsQuietReload = true
+    } else {
+      pendingLoadMoreKey = null
+      state.loadingMore = false
       viewNeedsReload = true
       state.loadingList = true
     }
   }
   state.listError = ""
-  if (!quiet) render(preserveScroll)
+  if (!quiet) {
+    if (more && state.screen === "compose") syncLoadMoreButton()
+    else render(preserveScroll)
+  }
 
   const tabParam = state.scope === "@inboxes" ? state.tab : null
   const after = more ? state.nextCursor : null
@@ -577,19 +607,33 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
     }
     state.loadingList = false
     state.loadingMore = false
+    const runQueued = !more && pendingLoadMoreKey === listKey && state.searchQuery === null && !!state.nextCursor
+    if (!more) {
+      refreshingListKey = null
+      pendingLoadMoreKey = null
+    }
     const splitReader = state.screen === "reader" && getSkin(state.prefs.layout).hasSplitPane
     if ((state.screen === "list" || splitReader) && state.searchQuery === null) {
       render(preserveScroll || more)
     } else {
       updateTitle()
+      if (state.screen === "compose" && !runQueued) syncLoadMoreButton()
     }
+    if (runQueued) void loadView({ more: true, preserveScroll: true })
   } catch (err) {
     if (epoch !== state.epoch || err instanceof AuthError) return
+    if (!more) {
+      refreshingListKey = null
+      pendingLoadMoreKey = null
+    }
     state.loadingList = false
     state.loadingMore = false
     if (more) {
       handleError(err, "Couldn't load more mail.")
-      render(true)
+      if (state.screen === "compose") syncLoadMoreButton()
+      else render(true)
+    } else if (quiet && state.screen === "compose") {
+      syncLoadMoreButton()
     } else {
       state.listError = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
       render()
@@ -606,18 +650,27 @@ async function loadSearch(
   const wasPendingOrFailed = state.loadingList || state.listError !== ""
   const wasLoadingMore = state.loadingMore
   const epoch = ++state.epoch
+  const listKey = `search:${query}`
   if (more) state.loadingMore = true
-  else if (!quiet) {
-    state.loadingList = true
-    state.loadingMore = false
-    state.searchHits = []
-    state.searchTotal = 0
-    state.searchNext = null
-    state.cursorKey = null
+  else {
+    refreshingListKey = listKey
+    if (quiet) {
+      if (pendingLoadMoreKey !== listKey) pendingLoadMoreKey = null
+      state.loadingMore = pendingLoadMoreKey === listKey
+    } else {
+      pendingLoadMoreKey = null
+      state.loadingList = true
+      state.loadingMore = false
+      state.searchHits = []
+      state.searchTotal = 0
+      state.searchNext = null
+      state.cursorKey = null
+    }
   }
   if (!quiet) {
     state.listError = ""
-    render(more || preserveScroll)
+    if (more && state.screen === "compose") syncLoadMoreButton()
+    else render(more || preserveScroll)
   }
 
   try {
@@ -638,6 +691,11 @@ async function loadSearch(
     state.listError = ""
     state.loadingList = false
     state.loadingMore = false
+    const runQueued = !more && pendingLoadMoreKey === listKey && state.searchQuery === query && !!state.searchNext
+    if (!more) {
+      refreshingListKey = null
+      pendingLoadMoreKey = null
+    }
     if (quiet) {
       if (state.cursorKey && !listCursorIds().includes(state.cursorKey)) state.cursorKey = null
       const splitReader = state.screen === "reader" && getSkin(state.prefs.layout).hasSplitPane
@@ -645,20 +703,33 @@ async function loadSearch(
         render(preserveScroll)
       } else {
         updateTitle()
+        if (state.screen === "compose" && !runQueued) syncLoadMoreButton()
       }
+      if (runQueued) void loadSearch(query, true, { preserveScroll: true })
       return
     }
-    render(more || preserveScroll)
+    if (more && state.screen === "compose") syncLoadMoreButton()
+    else render(more || preserveScroll)
+    if (runQueued) void loadSearch(query, true, { preserveScroll: true })
   } catch (err) {
     if (epoch !== state.epoch || state.searchQuery === null || err instanceof AuthError) return
+    const hadQueued = !more && pendingLoadMoreKey === listKey
+    if (!more) {
+      refreshingListKey = null
+      pendingLoadMoreKey = null
+    }
     state.loadingList = false
     state.loadingMore = false
     if (quiet && !wasPendingOrFailed) {
-      if (wasLoadingMore) render(preserveScroll)
+      if (wasLoadingMore || hadQueued) {
+        if (state.screen === "compose") syncLoadMoreButton()
+        else render(preserveScroll)
+      }
       return
     }
     state.listError = err instanceof CommandFault ? formatFault(err.fault) : formatFault(err)
-    render(more || preserveScroll)
+    if (state.screen === "compose") syncLoadMoreButton()
+    else render(more || preserveScroll)
   }
 }
 
@@ -1375,10 +1446,19 @@ const actions: Actions = {
   },
 
   loadMore() {
-    if (state.loadingMore) return
+    if (state.loadingMore || state.loadingList) return
+    const hasNext = state.searchQuery !== null ? !!state.searchNext : !!state.nextCursor
+    if (!hasNext) return
+    const key = activeListKey()
+    if (refreshingListKey === key) {
+      pendingLoadMoreKey = key
+      state.loadingMore = true
+      syncLoadMoreButton()
+      return
+    }
     if (state.searchQuery !== null) {
-      if (state.searchNext) void loadSearch(state.searchQuery, true)
-    } else if (state.nextCursor) {
+      void loadSearch(state.searchQuery, true)
+    } else {
       void loadView({ more: true, preserveScroll: true })
     }
   },
@@ -1404,6 +1484,8 @@ const actions: Actions = {
     if (state.searchQuery === null) return
     cancelDraftOpen()
     state.epoch += 1
+    refreshingListKey = null
+    pendingLoadMoreKey = null
     resetSearchState()
     state.cursorKey = null
     state.listError = ""
