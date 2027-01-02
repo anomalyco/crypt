@@ -280,15 +280,23 @@ priv fn cs_add_tick(mut db: sqlite.Db, account: str, event: cal_Seen, title: str
     if at >= window.end { return }
     let end_at: Option<i64> = .None
     let end_tick: Option<i64> = .None
+    let span_end: i64 = at
     if duration > 0 {
-        let finish: i64 = tick + duration
-        end_tick = .Some(finish)
-        if event.inv.end is .Some(e) && cal_nominal(e) {
-            finish = cal_resolve_wall(mut db, finish)?
+        let raw_end: i64 = tick + duration
+        let finish: i64 = if event.inv.end is .Some(e) {
+            if cal_nominal(e) { cal_resolve_wall(mut db, raw_end)? } else { raw_end }
+        } else if cal_nominal(start) {
+            cal_resolve_wall(mut db, raw_end)?
+        } else {
+            raw_end
         }
-        end_at = .Some(finish)
+        span_end = finish
+        if event.inv.end is .Some(_) {
+            end_tick = .Some(raw_end)
+            end_at = .Some(finish)
+        }
     }
-    if at < window.start && (end_at ?? at) <= window.start { return }
+    if at < window.start && span_end <= window.start { return }
     page.items.push(cs_Item {
         account: account.clone(), thread: event.thread.clone(), message: event.message.clone(),
         title: title.clone(), start_ms: at, end_ms: end_at, all_day: event.inv.all_day,
@@ -322,6 +330,7 @@ priv fn cs_gather_scan(mut db: sqlite.Db, account: str, scan: cs_Scan, window: c
         if start.frame == cal_Frame.Unplaced || start.utc_ms >= to { continue }
         let end: i64 = start.utc_ms
         if event.inv.end is .Some(e) { end = e.utc_ms }
+        else if event.inv.all_day && start.frame == cal_Frame.Date { end = start.utc_ms + cs_DAY }
         let series: Option<cal_Series> = cal_series(event.inv)
         if series is .None && end < from { continue }
         let response: str = cs_effective_with(mut db, account, identities, aliases, has_rsvp, event.inv)?
