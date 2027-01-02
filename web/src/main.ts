@@ -455,6 +455,8 @@ function enterLogin(error = ""): void {
   discardingCompose = null
   state.epoch += 1
   state.palette = { kind: "closed" }
+  paletteSeq += 1
+  paletteQuerySeq += 1
   state.settingsOpen = false
   state.foldersOpen = false
   state.loginError = error
@@ -1020,6 +1022,23 @@ function focusComposeInitial(): void {
   })
 }
 
+let paletteSeq = 0
+let paletteQuerySeq = 0
+
+function isAliasRelatedPalette(p: PaletteMode, account: string): boolean {
+  if (p.kind === "aliasAccount") return true
+  if (p.kind === "aliases" || p.kind === "fromDraft" || p.kind === "fromDefault") {
+    return p.account === account
+  }
+  return false
+}
+
+function refreshAliasPalette(account: string): void {
+  if (!isAliasRelatedPalette(state.palette, account)) return
+  const listEl = document.getElementById("palette-list")
+  if (listEl) renderPaletteList(listEl, state, actions)
+}
+
 let draftOpenSeq = 0
 let pendingDraftOpenKey: string | null = null
 let discardingCompose: ComposeState | null = null
@@ -1247,6 +1266,8 @@ const actions: Actions = {
   toggleFolders() {
     state.foldersOpen = !state.foldersOpen
     if (state.foldersOpen) {
+      paletteSeq += 1
+      paletteQuerySeq += 1
       state.palette = { kind: "closed" }
       state.settingsOpen = false
     }
@@ -1273,6 +1294,8 @@ const actions: Actions = {
   },
 
   openPalette(mode: PaletteMode = { kind: "commands" }) {
+    paletteSeq += 1
+    paletteQuerySeq += 1
     state.palette = mode
     state.paletteQuery = ""
     state.paletteIndex = 0
@@ -1283,6 +1306,8 @@ const actions: Actions = {
 
   closePalette() {
     if (state.palette.kind === "closed") return
+    paletteSeq += 1
+    paletteQuerySeq += 1
     state.palette = { kind: "closed" }
     state.paletteQuery = ""
     state.paletteIndex = 0
@@ -1290,6 +1315,7 @@ const actions: Actions = {
   },
 
   setPaletteQuery(q: string) {
+    paletteQuerySeq += 1
     state.paletteQuery = q
     state.paletteIndex = 0
     const listEl = document.getElementById("palette-list")
@@ -1904,15 +1930,27 @@ const actions: Actions = {
   },
 
   async addSenderAlias(account: string, pattern: string) {
+    const startedInAliases = state.palette.kind === "aliases" && state.palette.account === account
+    const openSeq = paletteSeq
+    const querySeq = paletteQuerySeq
     try {
       await cmd({ AddSenderAlias: { account, pattern, name: "" } })
       await loadDirectory()
-      state.paletteQuery = ""
-      state.paletteIndex = 0
-      const input = document.getElementById("palette-input") as HTMLInputElement | null
-      if (input) input.value = ""
-      const listEl = document.getElementById("palette-list")
-      if (listEl) renderPaletteList(listEl, state, actions)
+      if (!isLoggedIn()) return
+      if (
+        startedInAliases &&
+        paletteSeq === openSeq &&
+        paletteQuerySeq === querySeq &&
+        state.palette.kind === "aliases" &&
+        state.palette.account === account
+      ) {
+        state.paletteQuery = ""
+        paletteQuerySeq += 1
+        state.paletteIndex = 0
+        const input = document.getElementById("palette-input") as HTMLInputElement | null
+        if (input) input.value = ""
+      }
+      refreshAliasPalette(account)
       showToast(`Added ${pattern}`)
     } catch (err) {
       handleError(err, "Couldn't add alias.")
@@ -1923,8 +1961,8 @@ const actions: Actions = {
     try {
       await cmd({ RemoveSenderAlias: { account, pattern } })
       await loadDirectory()
-      const listEl = document.getElementById("palette-list")
-      if (listEl) renderPaletteList(listEl, state, actions)
+      if (!isLoggedIn()) return
+      refreshAliasPalette(account)
       showToast(`Removed ${pattern}`)
     } catch (err) {
       handleError(err, "Couldn't remove alias.")
