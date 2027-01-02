@@ -1034,18 +1034,18 @@ function removeThreadLocally(key: ConvKey): void {
 function patchThreadLocally(key: ConvKey, patch: { unread?: boolean; starred?: boolean }): void {
   const id = threadCursorId(key)
   let unreadDelta = 0
-  const apply = (t: ThreadRow) => {
+  const apply = (t: ThreadRow, countInView: boolean) => {
     if (patch.unread !== undefined && t.facts.unread !== patch.unread) {
-      unreadDelta = patch.unread ? 1 : -1
+      if (countInView) unreadDelta = patch.unread ? 1 : -1
       t.facts.unread = patch.unread
     }
     if (patch.starred !== undefined) t.facts.starred = patch.starred
   }
   for (const r of state.rows) {
-    if ("Thread" in r && threadCursorId(r.Thread.key) === id) apply(r.Thread)
+    if ("Thread" in r && threadCursorId(r.Thread.key) === id) apply(r.Thread, true)
   }
   for (const h of state.searchHits) {
-    if (threadCursorId(h.row.key) === id) apply(h.row)
+    if (threadCursorId(h.row.key) === id) apply(h.row, false)
   }
   if (unreadDelta !== 0 && state.view) {
     state.view.count.unread = Math.max(0, state.view.count.unread + unreadDelta)
