@@ -625,7 +625,7 @@ async function loadSearch(
     if (p.revision >= state.revision) state.revision = p.revision
     state.searchHits = more ? [...state.searchHits, ...p.hits] : p.hits
     state.searchTotal = p.total
-    state.searchNext = p.more ? p.next : null
+    state.searchNext = p.next ?? null
     state.listError = ""
     state.loadingList = false
     state.loadingMore = false
