@@ -248,7 +248,7 @@ export function sanitizeHtml(html: string, opts: SanitizeOptions = {}): Sanitize
   return { fragment: out, blockedImages, remoteImagesShown, trackersRemoved }
 }
 
-const URL_RE = /\b(https?:\/\/[^\s<>"')\]]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
+const URL_RE = /\b(https?:\/\/[^\s<>"'\]]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
 
 const MAX_QUOTE_DEPTH = 16
 
@@ -306,22 +306,39 @@ function appendLinkified(parent: Node, line: string): void {
   while ((m = URL_RE.exec(line)) !== null) {
     if (m.index > last) parent.appendChild(document.createTextNode(line.slice(last, m.index)))
     let raw = m[0]
-    let trail = ""
-    while (/[.,;:!?)]$/.test(raw) && (raw.endsWith(")") ? !raw.includes("(") : true)) {
-      trail = raw.slice(-1) + trail
+    const isMail = !/^https?:\/\//i.test(raw)
+    if (!isMail) {
+      let depth = 0
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i]
+        if (ch === "(") depth += 1
+        else if (ch === ")") {
+          if (depth === 0) {
+            raw = raw.slice(0, i)
+            break
+          }
+          depth -= 1
+        }
+      }
+    }
+    while (/[.,;:!?]$/.test(raw)) {
       raw = raw.slice(0, -1)
     }
-    const isMail = !/^https?:\/\//i.test(raw)
-    const a = document.createElement("a")
-    a.href = isMail ? `mailto:${raw}` : raw
-    a.textContent = raw
-    if (!isMail) {
-      a.target = "_blank"
-      a.rel = "noopener noreferrer nofollow"
+    const end = m.index + raw.length
+    if (!isMail && /^https?:\/\/$/i.test(raw)) {
+      parent.appendChild(document.createTextNode(raw))
+    } else {
+      const a = document.createElement("a")
+      a.href = isMail ? `mailto:${raw}` : raw
+      a.textContent = raw
+      if (!isMail) {
+        a.target = "_blank"
+        a.rel = "noopener noreferrer nofollow"
+      }
+      parent.appendChild(a)
     }
-    parent.appendChild(a)
-    if (trail) parent.appendChild(document.createTextNode(trail))
-    last = m.index + m[0].length
+    last = end
+    URL_RE.lastIndex = end > m.index ? end : m.index + 1
   }
   if (last < line.length) parent.appendChild(document.createTextNode(line.slice(last)))
 }
