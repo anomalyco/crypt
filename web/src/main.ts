@@ -710,6 +710,7 @@ async function fetchLatestReader(
 async function openConversation(key: ConvKey): Promise<void> {
   const threads = visibleThreads()
   const idx = threads.findIndex((t) => t.key.account === key.account && t.key.id === key.id)
+  const rowUnread = idx >= 0 && threads[idx].facts.unread
   const total = state.searchQuery !== null ? state.searchTotal : (state.view?.count.total ?? threads.length)
   const seq = ++readerSeq
   readerIsTail = false
@@ -747,7 +748,8 @@ async function openConversation(key: ConvKey): Promise<void> {
       if (rich?.html) state.reader.bodies.set(mid, rich.html)
     }
     const msgs = page.messages
-    let hadUnread = false
+    const currentRow = visibleThreads().find((t) => t.key.account === key.account && t.key.id === key.id)
+    let hadUnread = tail && !!page.earlier && (currentRow ? currentRow.facts.unread : rowUnread)
     for (const m of msgs) {
       if (m.header.unread) {
         hadUnread = true
