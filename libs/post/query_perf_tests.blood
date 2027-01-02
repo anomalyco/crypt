@@ -581,3 +581,43 @@ test "file_parts cache stays in sync, matches fallback Files across scopes/filte
         assert get_int(mut db, "SELECT count(*) FROM main.file_parts", [])? == 6
     }
 }
+
+test "Agenda gives date-only all-day events without DTEND an implicit one-day span (#340)" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        let solo = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:ad-solo@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260102\r\nSUMMARY:HolidaySolo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let weekly = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:ad-rec@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20251226\r\nRRULE:FREQ=WEEKLY;COUNT=2\r\nSUMMARY:HolidayRecur\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let two = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:ad-two@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260102\r\nDTEND;VALUE=DATE:20260104\r\nSUMMARY:TwoDay\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let timed = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:tm-noend@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T010000\r\nSUMMARY:TimedNoEnd\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+        // Parsed invitation keeps end == None (preserving RSVP markers).
+        let parsed = cal_parse(solo)
+        assert parsed.len() == 1 && parsed[0].all_day && parsed[0].end is .None
+
+        assert in_store(mut db, qp_mail("a", "m1", "t1", t0, false, false, "inbox", [in_File { name: "1.ics", mime: "text/calendar", data: solo.to_vec() }]), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m2", "t2", t0 + 1, false, false, "inbox", [in_File { name: "2.ics", mime: "text/calendar", data: weekly.to_vec() }]), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m3", "t3", t0 + 2, false, false, "inbox", [in_File { name: "3.ics", mime: "text/calendar", data: two.to_vec() }]), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m4", "t4", t0 + 3, false, false, "inbox", [in_File { name: "4.ics", mime: "text/calendar", data: timed.to_vec() }]), QP_NOW, false)?
+
+        let jan2_nom: i64 = 1_767_312_000_000 // 2026-01-02T00:00:00
+        let jan3_nom: i64 = jan2_nom + cs_DAY
+        let day_start = cal_resolve_wall(mut db, jan2_nom)?
+        let next_day = cal_resolve_wall(mut db, jan3_nom)?
+        let midday = day_start + 12 * 3_600_000
+
+        // Midday on Jan 2: both one-off and recurring all-day events without DTEND stay visible,
+        // while the earlier timed event without DTEND is excluded.
+        let mid = run(mut db, "{\"Agenda\":{\"accounts\":[\"a\"],\"start_ms\":${midday},\"end_ms\":${next_day + cs_DAY}}}", QP_NOW)?
+        assert mid.contains("HolidaySolo") && mid.contains("HolidayRecur") && mid.contains("TwoDay")
+        assert !mid.contains("TimedNoEnd")
+        assert mid.contains("\"dates\":[${jan2_nom},null]")
+
+        // Starting at local midnight on Jan 3: implicit 1-day events are gone; explicit 2-day stays.
+        let after = run(mut db, "{\"Agenda\":{\"accounts\":[\"a\"],\"start_ms\":${next_day},\"end_ms\":${next_day + cs_DAY}}}", QP_NOW)?
+        assert !after.contains("HolidaySolo") && !after.contains("HolidayRecur") && after.contains("TwoDay")
+    }
+}
