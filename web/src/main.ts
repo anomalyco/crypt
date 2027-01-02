@@ -288,10 +288,14 @@ function updateTitle(): void {
 }
 
 function renderOverlay(): void {
-  const prevSettingsScroll =
-    state.palette.kind === "closed" && state.settingsOpen
-      ? (overlaySlot.querySelector<HTMLElement>(".settings-body")?.scrollTop ?? 0)
-      : 0
+  const keepingSettings = state.palette.kind === "closed" && state.settingsOpen
+  const prevSheet = keepingSettings ? overlaySlot.querySelector<HTMLElement>(".settings-sheet") : null
+  const prevSettingsScroll = prevSheet?.querySelector<HTMLElement>(".settings-body")?.scrollTop ?? 0
+  const active = document.activeElement
+  const prevFocusKey =
+    prevSheet && active instanceof HTMLElement && prevSheet.contains(active)
+      ? (active.closest<HTMLElement>("[data-settings-focus]")?.dataset.settingsFocus ?? "close")
+      : null
   clear(overlaySlot)
   if (state.palette.kind !== "closed") {
     overlaySlot.appendChild(renderPalette(state, actions))
@@ -300,6 +304,19 @@ function renderOverlay(): void {
     if (prevSettingsScroll > 0) {
       const body = overlaySlot.querySelector<HTMLElement>(".settings-body")
       if (body) body.scrollTop = prevSettingsScroll
+    }
+    if (prevFocusKey !== null) {
+      let target: HTMLElement | null = null
+      let closeBtn: HTMLElement | null = null
+      for (const node of overlaySlot.querySelectorAll<HTMLElement>("[data-settings-focus]")) {
+        const k = node.dataset.settingsFocus
+        if (k === "close") closeBtn = node
+        if (k === prevFocusKey && !(node instanceof HTMLButtonElement && node.disabled)) {
+          target = node
+          break
+        }
+      }
+      ;(target ?? closeBtn)?.focus({ preventScroll: true })
     }
   } else if (state.foldersOpen) {
     overlaySlot.appendChild(renderFolders(state, actions))

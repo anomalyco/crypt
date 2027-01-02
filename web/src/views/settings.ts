@@ -33,6 +33,7 @@ function segmented<T extends string | number>(
           type: "button",
           role: "radio",
           "aria-checked": opt.id === current ? "true" : "false",
+          dataset: { settingsFocus: `seg:${label}:${String(opt.id)}` },
           onClick: () => onPick(opt.id),
         },
         opt.name,
@@ -60,6 +61,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
         "aria-label": a.name,
         "aria-checked": active ? "true" : "false",
         style: `background-color: ${hex}`,
+        dataset: { settingsFocus: `accent:${a.id}` },
         onClick: () => actions.setAccent(a.id),
       })
       if (active) {
@@ -114,6 +116,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
                     class: "key-btn is-sm",
                     type: "button",
                     disabled: state.checking,
+                    dataset: { settingsFocus: `account:${acct.info.id}:retry` },
                     onClick: () => actions.checkNow(acct.info.id),
                   },
                   state.checking ? "Checking…" : "Retry",
@@ -125,6 +128,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
                   {
                     class: "key-btn is-sm",
                     type: "button",
+                    dataset: { settingsFocus: `account:${acct.info.id}:default-sender` },
                     onClick: () => {
                       actions.closeSettings()
                       actions.openPalette({ kind: "fromDefault", account: acct.info.id })
@@ -139,6 +143,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
                   {
                     class: "key-btn is-sm",
                     type: "button",
+                    dataset: { settingsFocus: `account:${acct.info.id}:aliases` },
                     onClick: () => {
                       actions.closeSettings()
                       actions.openPalette({ kind: "aliases", account: acct.info.id })
@@ -208,7 +213,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
           { class: "settings-reset" },
           el(
             "button",
-            { class: "key-btn is-sm", type: "button", onClick: () => actions.resetPrefs() },
+            { class: "key-btn is-sm", type: "button", dataset: { settingsFocus: "reset-appearance" }, onClick: () => actions.resetPrefs() },
             "Reset appearance",
           ),
         )
@@ -251,6 +256,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
         {
           class: "key-btn is-sm is-danger",
           type: "button",
+          dataset: { settingsFocus: "sign-out" },
           onClick: () => {
             actions.closeSettings()
             void actions.logout()
@@ -271,7 +277,7 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
       el("h2", { class: "settings-title" }, "Settings"),
       el(
         "button",
-        { type: "button", title: "Close", "aria-label": "Close", onClick: () => actions.closeSettings() },
+        { type: "button", title: "Close", "aria-label": "Close", dataset: { settingsFocus: "close" }, onClick: () => actions.closeSettings() },
         keycaps(["Esc"]),
       ),
     ),
