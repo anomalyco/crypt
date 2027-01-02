@@ -195,7 +195,9 @@ export function renderList(
           ev.preventDefault()
           actions.runSearch(input.value)
         } else if (ev.key === "Escape") {
+          if (state.palette.kind !== "closed" || state.settingsOpen || state.foldersOpen) return
           ev.preventDefault()
+          ev.stopPropagation()
           actions.exitSearch()
         }
       },
