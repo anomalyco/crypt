@@ -403,15 +403,24 @@ function updateBandOnly(): void {
 
 function updateComposeStatus(): void {
   const c = state.compose
+  if (!c) return
   const node = document.getElementById("compose-status")
-  if (!c || !node) return
-  node.textContent = c.sending
-    ? "Sending…"
-    : c.saving
-      ? "Saving…"
-      : c.dirty
-        ? "Unsaved"
-        : c.status || "Saved"
+  if (node) {
+    node.textContent = c.sending
+      ? "Sending…"
+      : c.saving
+        ? "Saving…"
+        : c.dirty
+          ? "Unsaved"
+          : c.status || "Saved"
+  }
+  const busy = c.sending || c.saving
+  for (const btn of document.querySelectorAll<HTMLButtonElement>("button[data-compose-action]")) {
+    btn.disabled = busy
+    const action = btn.dataset.composeAction
+    if (action === "send") btn.textContent = c.sending ? "Sending…" : "Send"
+    else if (action === "save-primary") btn.textContent = c.saving ? "Saving…" : "Save draft"
+  }
 }
 
 function handleError(err: unknown, fallback?: string): void {

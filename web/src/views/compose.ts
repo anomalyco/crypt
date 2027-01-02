@@ -166,6 +166,7 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
         {
           class: "key-btn is-primary",
           type: "button",
+          dataset: { composeAction: "send" },
           disabled: c.sending || c.saving,
           onClick: () => void actions.sendCompose(),
         },
@@ -179,6 +180,7 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
         {
           class: "key-btn",
           type: "button",
+          dataset: { composeAction: "save" },
           disabled: c.sending || c.saving,
           onClick: () => void actions.saveCompose(false),
         },
@@ -192,6 +194,7 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
         {
           class: "key-btn is-primary",
           type: "button",
+          dataset: { composeAction: "save-primary" },
           disabled: c.sending || c.saving,
           onClick: () => void actions.saveCompose(false),
         },
@@ -207,6 +210,7 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
       {
         class: "key-btn",
         type: "button",
+        dataset: { composeAction: "discard" },
         disabled: c.sending || c.saving,
         onClick: () => void actions.discardCompose(),
       },
